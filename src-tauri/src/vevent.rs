@@ -388,15 +388,90 @@ pub fn build_ics(uid: &str, input: &EventInput, existing: Option<&str>) -> Resul
             out.push("END:VCALENDAR".into());
         }
     }
-    let mut s = String::new();
-    for l in out {
-        if l.is_empty() {
+    Ok(render_lines(out))
+}
+
+/// Edit only the requested properties of a single VEVENT. Retain alarms and extension
+/// fields verbatim when they were not requested, including non-display alarms.
+pub fn patch_ics(
+    text: &str,
+    input: &EventInput,
+    changes: &crate::cli_protocol::Changes,
+) -> Result<String, String> {
+    let replace = |name: &str| match name {
+        "DTSTAMP" | "LAST-MODIFIED" => true,
+        "DTSTART" | "DTEND" | "DURATION" => changes.start.is_some() || changes.end.is_some(),
+        "SUMMARY" => changes.title.is_some(),
+        "LOCATION" => changes.location.is_some(),
+        "DESCRIPTION" => changes.description.is_some(),
+        _ => false,
+    };
+    let mut inserted = Vec::new();
+    let mut in_alarm = false;
+    for line in input_lines(input)? {
+        if line == "BEGIN:VALARM" {
+            in_alarm = true;
+        }
+        if (in_alarm && changes.reminders.is_some()) || (!in_alarm && replace(property_name(&line))) {
+            let end_alarm = line == "END:VALARM";
+            inserted.push(line);
+            if end_alarm {
+                in_alarm = false;
+            }
+        } else if line == "END:VALARM" {
+            in_alarm = false;
+        }
+    }
+
+    let mut lines = Vec::new();
+    let mut in_event = false;
+    let mut updated = false;
+    let mut component_depth = 0usize;
+    for line in unfold(text) {
+        let upper = line.to_ascii_uppercase();
+        if upper == "BEGIN:VEVENT" {
+            if in_event || updated {
+                return Err("Expected a single VEVENT".into());
+            }
+            in_event = true;
+        } else if in_event && upper == "END:VEVENT" && component_depth == 0 {
+            lines.append(&mut inserted);
+            in_event = false;
+            updated = true;
+        } else if in_event && upper == "BEGIN:VALARM" && changes.reminders.is_some() && component_depth == 0 {
+            in_alarm = true;
+            continue;
+        } else if in_alarm {
+            if upper == "END:VALARM" {
+                in_alarm = false;
+            }
+            continue;
+        } else if in_event && upper.starts_with("BEGIN:") {
+            component_depth += 1;
+        } else if in_event && upper.starts_with("END:") && component_depth > 0 {
+            component_depth -= 1;
+        } else if in_event && component_depth == 0 && replace(property_name(&upper)) {
             continue;
         }
-        s.push_str(&fold(&l));
-        s.push_str("\r\n");
+        lines.push(line);
     }
-    Ok(s)
+    if !updated || in_event {
+        return Err("Expected a complete VEVENT".into());
+    }
+    Ok(render_lines(lines))
+}
+
+fn property_name(line: &str) -> &str {
+    line.split([';', ':']).next().unwrap_or("")
+}
+
+fn render_lines(lines: Vec<String>) -> String {
+    let mut output = String::new();
+    for line in lines.iter().filter(|line| !line.is_empty()) {
+        output.push_str(&fold(line));
+        output.push_str("\r\n");
+    }
+    output
 }
 
 #[cfg(test)]
@@ -415,6 +490,19 @@ mod tests {
             description: None,
             reminders: vec![10],
         }
+    }
+
+    #[test]
+    fn cli_time_patch_keeps_other_ical_properties_and_alarms() {
+        let original = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:test\r\nDTSTART:20261230T000000Z\r\nDTEND:20261230T010000Z\r\nLOCATION:Room\r\nX-CUSTOM:keep\r\nBEGIN:VALARM\r\nACTION:EMAIL\r\nDESCRIPTION:Keep this alarm\r\nTRIGGER:-PT1H\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let event = input();
+        let changes = crate::cli_protocol::Changes { start: Some(event.start.clone()), end: Some(event.end.clone()), ..Default::default() };
+        let edited = patch_ics(original, &event, &changes).unwrap();
+        assert!(edited.contains("DTSTART:20260910T060000Z"));
+        assert!(edited.contains("LOCATION:Room"));
+        assert!(edited.contains("X-CUSTOM:keep"));
+        assert!(edited.contains("ACTION:EMAIL"));
+        assert!(!edited.contains("DTSTART:20261230T000000Z"));
     }
 
     #[test]

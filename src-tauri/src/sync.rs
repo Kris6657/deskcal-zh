@@ -10,12 +10,42 @@ use tauri::{AppHandle, Emitter, Manager};
 pub async fn sync_range(app: &AppHandle, range_start: NaiveDate, range_end: NaiveDate) -> SyncResult {
     let state = app.state::<AppState>();
     let _guard = state.sync_lock.lock().await;
-    do_sync(app, range_start, range_end).await
+    *state.last_range.lock().unwrap() = (range_start, range_end);
+    let result = fetch_range(&state, range_start, range_end, Scope::Display).await;
+    if !result.calendars.is_empty() || result.errors.is_empty() {
+        state.set_cache(result.clone());
+    }
+    let _ = app.emit("events-updated", &result);
+    result
 }
 
-async fn do_sync(app: &AppHandle, range_start: NaiveDate, range_end: NaiveDate) -> SyncResult {
-    let state = app.state::<AppState>();
-    *state.last_range.lock().unwrap() = (range_start, range_end);
+#[derive(Clone, Copy)]
+pub enum Scope<'a> {
+    Display,
+    Calendars(Option<&'a str>),
+    Events(Option<&'a str>),
+}
+
+impl<'a> Scope<'a> {
+    fn id(self) -> Option<&'a str> {
+        match self {
+            Self::Display => None,
+            Self::Calendars(id) | Self::Events(id) => id,
+        }
+    }
+
+    fn includes(self, id: &str) -> bool {
+        self.id().is_none_or(|wanted| id == wanted)
+    }
+}
+
+/// Fetch without changing the desktop cache or the selected background sync range.
+pub async fn fetch_range(
+    state: &AppState,
+    range_start: NaiveDate,
+    range_end: NaiveDate,
+    scope: Scope<'_>,
+) -> SyncResult {
     let settings = state.settings();
     let accounts = state.accounts();
     let http = state.http.clone();
@@ -24,15 +54,21 @@ async fn do_sync(app: &AppHandle, range_start: NaiveDate, range_end: NaiveDate) 
     let mut events: Vec<CalEvent> = Vec::new();
     let mut errors: Vec<SyncError> = Vec::new();
 
-    let wanted = |cal: &CalendarInfo| -> bool {
-        match settings.calendars.get(&cal.id) {
-            Some(p) => p.visible || p.notify,
-            None => true,
-        }
+    let active = |id: &str| settings.calendars.get(id).is_none_or(|p| p.visible || p.notify);
+    let wanted = |cal: &CalendarInfo| match scope {
+        Scope::Calendars(_) => false,
+        Scope::Display | Scope::Events(None) => active(&cal.id),
+        Scope::Events(Some(id)) => cal.id == id,
     };
 
     // ── Google (one or more linked accounts) ──
     for account in &accounts.google_accounts {
+        if scope.id().is_some_and(|id| {
+            id.strip_prefix("google:").and_then(|rest| rest.split_once(':'))
+                .is_none_or(|(account_id, _)| account_id != account.id)
+        }) {
+            continue;
+        }
         let Some(refresh) = store::get_secret(&store::google_secret_key(&account.id)) else {
             errors.push(SyncError {
                 provider: Provider::Google,
@@ -41,7 +77,7 @@ async fn do_sync(app: &AppHandle, range_start: NaiveDate, range_end: NaiveDate) 
             continue;
         };
         match google_token(
-            &state,
+            state,
             &http,
             &settings.google.client_id,
             &settings.google.client_secret,
@@ -67,7 +103,7 @@ async fn do_sync(app: &AppHandle, range_start: NaiveDate, range_end: NaiveDate) 
                             Err(e) => errors.push(SyncError { provider: Provider::Google, message: format!("同步任务失败：{e}") }),
                         }
                     }
-                    calendars.extend(cals);
+                    calendars.extend(cals.into_iter().filter(|cal| scope.includes(&cal.id)));
                 }
                 Err(e) => errors.push(SyncError { provider: Provider::Google, message: e }),
             },
@@ -76,10 +112,12 @@ async fn do_sync(app: &AppHandle, range_start: NaiveDate, range_end: NaiveDate) 
     }
 
     // ── Apple (iCloud CalDAV) ──
-    if let (Some(apple_id), Some(password)) = (
-        accounts.apple_id.clone(),
-        store::get_secret(store::SECRET_APPLE_PASSWORD),
-    ) {
+    let apple = accounts.apple_id.clone().filter(|_| scope.id().is_none_or(|id| id.starts_with("apple:")));
+    let password = apple.as_ref().and_then(|_| store::get_secret(store::SECRET_APPLE_PASSWORD));
+    if apple.is_some() && password.is_none() {
+        errors.push(SyncError { provider: Provider::Apple, message: "iCloud credentials are unavailable".into() });
+    }
+    if let (Some(apple_id), Some(password)) = (apple, password) {
         let creds = std::sync::Arc::new(AppleCreds { apple_id, password });
         let home = match accounts.apple_home_url.clone() {
             Some(h) => Ok(h),
@@ -103,7 +141,7 @@ async fn do_sync(app: &AppHandle, range_start: NaiveDate, range_end: NaiveDate) 
                             Err(e) => errors.push(SyncError { provider: Provider::Apple, message: format!("同步任务失败：{e}") }),
                         }
                     }
-                    calendars.extend(cals);
+                    calendars.extend(cals.into_iter().filter(|cal| scope.includes(&cal.id)));
                 }
                 Err(e) => errors.push(SyncError { provider: Provider::Apple, message: e }),
             },
@@ -116,9 +154,9 @@ async fn do_sync(app: &AppHandle, range_start: NaiveDate, range_end: NaiveDate) 
         let mut set = tokio::task::JoinSet::new();
         for feed in accounts.ics_feeds.iter().cloned() {
             let id = crate::feed::calendar_id(&feed.id);
-            let wanted_feed = match settings.calendars.get(&id) {
-                Some(p) => p.visible || p.notify,
-                None => true,
+            let wanted_feed = match scope {
+                Scope::Display | Scope::Events(None) => active(&id),
+                _ => scope.includes(&id),
             };
             if !wanted_feed {
                 continue;
@@ -130,7 +168,9 @@ async fn do_sync(app: &AppHandle, range_start: NaiveDate, range_end: NaiveDate) 
             match r {
                 Ok(Ok((cal, evs))) => {
                     calendars.push(cal);
-                    events.extend(evs);
+                    if !matches!(scope, Scope::Calendars(_)) {
+                        events.extend(evs);
+                    }
                 }
                 Ok(Err(e)) => errors.push(SyncError { provider: Provider::Ics, message: e }),
                 Err(e) => errors.push(SyncError { provider: Provider::Ics, message: format!("同步任务失败：{e}") }),
@@ -140,7 +180,7 @@ async fn do_sync(app: &AppHandle, range_start: NaiveDate, range_end: NaiveDate) 
 
     // The same remote calendar (e.g. 대한민국의 휴일) can be subscribed from several linked
     // accounts; show each occurrence once by keying on the provider-side ids.
-    {
+    if matches!(scope, Scope::Display) {
         // Keep the actionable copy when the same calendar is shared across linked accounts.
         events.sort_by_key(|e| (
             settings.calendars.get(&e.calendar_id).is_some_and(|p| !p.visible),
@@ -159,26 +199,8 @@ async fn do_sync(app: &AppHandle, range_start: NaiveDate, range_end: NaiveDate) 
         });
     }
 
-    // Timed events that run from midnight to a later midnight are really whole-day events
-    // (Google shows them as bars too); normalise them so every view treats them as all-day.
-    for e in events.iter_mut() {
-        if e.all_day {
-            continue;
-        }
-        let (Ok(s), Ok(en)) = (
-            chrono::DateTime::parse_from_rfc3339(&e.start),
-            chrono::DateTime::parse_from_rfc3339(&e.end),
-        ) else {
-            continue;
-        };
-        let s = s.with_timezone(&Local);
-        let en = en.with_timezone(&Local);
-        let at_midnight = |d: &chrono::DateTime<Local>| d.time() == chrono::NaiveTime::MIN;
-        if at_midnight(&s) && at_midnight(&en) && en > s {
-            e.all_day = true;
-            e.start = s.date_naive().to_string();
-            e.end = en.date_naive().to_string();
-        }
+    for event in &mut events {
+        normalize_event(event);
     }
 
     events.sort_by(|a, b| a.start.cmp(&b.start).then(a.title.cmp(&b.title)));
@@ -194,21 +216,31 @@ async fn do_sync(app: &AppHandle, range_start: NaiveDate, range_end: NaiveDate) 
         errors.len()
     );
 
-    let result = SyncResult {
+    SyncResult {
         calendars,
         events,
         synced_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         errors,
         range_start: range_start.to_string(),
         range_end: range_end.to_string(),
-    };
-    // Keep the previous good cache if every provider failed and nothing came back.
-    let all_failed = result.calendars.is_empty() && !result.errors.is_empty();
-    if !all_failed {
-        state.set_cache(result.clone());
     }
-    let _ = app.emit("events-updated", &result);
-    result
+}
+
+pub fn normalize_event(event: &mut CalEvent) {
+    if event.all_day {
+        return;
+    }
+    let (Ok(start), Ok(end)) = (
+        chrono::DateTime::parse_from_rfc3339(&event.start),
+        chrono::DateTime::parse_from_rfc3339(&event.end),
+    ) else { return };
+    let start = start.with_timezone(&Local);
+    let end = end.with_timezone(&Local);
+    if start.time() == chrono::NaiveTime::MIN && end.time() == chrono::NaiveTime::MIN && end > start {
+        event.all_day = true;
+        event.start = start.date_naive().to_string();
+        event.end = end.date_naive().to_string();
+    }
 }
 
 pub async fn google_token(

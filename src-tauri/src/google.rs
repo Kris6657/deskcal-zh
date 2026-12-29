@@ -388,6 +388,7 @@ struct GEvent {
     guests_can_modify: bool,
     #[serde(rename = "recurringEventId")]
     recurring_event_id: Option<String>,
+    recurrence: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -500,7 +501,7 @@ fn to_event(e: GEvent, cal: &CalendarInfo) -> Option<CalEvent> {
         attendees_omitted: e.attendees_omitted,
         response_status,
         can_respond,
-        recurring: e.recurring_event_id.is_some(),
+        recurring: e.recurring_event_id.is_some() || e.recurrence.is_some_and(|rules| !rules.is_empty()),
     })
 }
 
@@ -598,19 +599,24 @@ async fn respond_event_at(
     Ok(event)
 }
 
+fn insert_request(
+    http: &reqwest::Client,
+    token: &str,
+    calendar_id: &str,
+    input: &crate::model::EventInput,
+) -> reqwest::RequestBuilder {
+    http.post(format!("https://www.googleapis.com/calendar/v3/calendars/{}/events", urlencode(calendar_id)))
+        .bearer_auth(token)
+        .json(&event_body(input))
+}
+
 pub async fn create_event(
     http: &reqwest::Client,
     token: &str,
     cal_remote_id: &str,
     input: &crate::model::EventInput,
 ) -> Result<(), String> {
-    let resp = http
-        .post(format!(
-            "https://www.googleapis.com/calendar/v3/calendars/{}/events",
-            urlencode(cal_remote_id)
-        ))
-        .bearer_auth(token)
-        .json(&event_body(input))
+    let resp = insert_request(http, token, cal_remote_id, input)
         .send()
         .await
         .map_err(|e| format!("新建 Google 日程失败：{e}"))?;
@@ -636,6 +642,100 @@ pub async fn update_event(
         .await
         .map_err(|e| format!("修改 Google 日程失败：{e}"))?;
     check_write(resp, "修改日程").await
+}
+
+async fn cli_write(
+    request: reqwest::RequestBuilder,
+    calendar: &CalendarInfo,
+    known_id: Option<String>,
+) -> Result<crate::cli_calendar::ConfirmedWrite, crate::cli_protocol::CliError> {
+    use crate::cli_calendar::{write_response_error, ConfirmedWrite};
+    let response = request.send().await.map_err(|_| crate::cli_calendar::unknown_write())?;
+    if !response.status().is_success() {
+        return Err(write_response_error(response.status()));
+    }
+    let returned = response.json::<GEvent>().await.ok();
+    let event_id = returned.as_ref().map(|event| event.id.clone()).or(known_id);
+    let event = returned.and_then(|event| to_event(event, calendar));
+    Ok(ConfirmedWrite { event_id, event })
+}
+
+pub async fn cli_create(
+    http: &reqwest::Client,
+    token: &str,
+    calendar: &CalendarInfo,
+    input: &crate::model::EventInput,
+) -> Result<crate::cli_calendar::ConfirmedWrite, crate::cli_protocol::CliError> {
+    cli_write(insert_request(http, token, &calendar.remote_id, input), calendar, None).await
+}
+
+pub async fn cli_update(
+    http: &reqwest::Client,
+    token: &str,
+    calendar: &CalendarInfo,
+    event_id: &str,
+    changes: &crate::cli_protocol::Changes,
+) -> Result<crate::cli_calendar::ConfirmedWrite, crate::cli_protocol::CliError> {
+    use crate::cli_calendar::{edited_input, read_response_error};
+    use crate::cli_protocol::CliError;
+    if event_id.is_empty() || !event_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'
+        || byte == b'-' || byte == b'@' || byte == b'.')
+    {
+        return Err(CliError::new("INVALID_ARGUMENT", "Invalid Google eventId"));
+    }
+    let url = format!("https://www.googleapis.com/calendar/v3/calendars/{}/events/{}",
+        urlencode(&calendar.remote_id), urlencode(event_id));
+    let response = http.get(&url).bearer_auth(token).send().await
+        .map_err(|_| CliError::new("PROVIDER_UNAVAILABLE", "Google Calendar could not be reached"))?;
+    if !response.status().is_success() {
+        return Err(read_response_error(response.status()));
+    }
+    let etag = response.headers().get(reqwest::header::ETAG).cloned();
+    let mut document = response.json::<serde_json::Value>().await
+        .map_err(|_| CliError::new("PROVIDER_UNAVAILABLE", "Google returned an invalid event"))?;
+    let etag = etag.or_else(|| document.get("etag").and_then(|etag| etag.as_str()).and_then(|etag| etag.parse().ok()));
+    let current = serde_json::from_value::<GEvent>(document.take()).ok()
+        .and_then(|event| to_event(event, calendar))
+        .ok_or_else(|| CliError::new("EVENT_NOT_FOUND", "There is no editable event with that ID"))?;
+    let edited = edited_input(&current, changes)?;
+    let body = cli_patch_body(&edited, changes);
+    let mut request = http.patch(url).bearer_auth(token).json(&body);
+    if let Some(etag) = etag {
+        request = request.header(reqwest::header::IF_MATCH, etag);
+    }
+    cli_write(request, calendar, Some(event_id.into())).await
+}
+
+fn cli_patch_body(input: &crate::model::EventInput, changes: &crate::cli_protocol::Changes) -> serde_json::Value {
+    let mut body = event_body(input);
+    if let Some(fields) = body.as_object_mut() {
+        fields.retain(|name, _| match name.as_str() {
+            "summary" => changes.title.is_some(),
+            "start" => changes.start.is_some(),
+            "end" => changes.end.is_some(),
+            "location" => changes.location.is_some(),
+            "description" => changes.description.is_some(),
+            "reminders" => changes.reminders.is_some(),
+            _ => false,
+        });
+    }
+    body
+}
+
+#[cfg(test)]
+#[test]
+fn cli_time_patch_sends_only_time_fields() {
+    let input = crate::model::EventInput {
+        calendar_id: "example".into(), title: "Existing".into(),
+        start: "2026-12-30T09:00:00+08:00".into(), end: "2026-12-30T09:30:00+08:00".into(),
+        all_day: false, location: Some("Room 10".into()), description: None, reminders: vec![10],
+    };
+    let changes = crate::cli_protocol::Changes { start: Some(input.start.clone()), end: Some(input.end.clone()), ..Default::default() };
+    let patch = cli_patch_body(&input, &changes);
+    assert_eq!(patch, serde_json::json!({
+        "start": { "dateTime": input.start },
+        "end": { "dateTime": input.end },
+    }));
 }
 
 pub async fn delete_event(

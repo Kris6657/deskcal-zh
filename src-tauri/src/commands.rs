@@ -90,7 +90,7 @@ async fn resync_last(app: &AppHandle) -> SyncResult {
 
 /// Resolves (provider, account id, provider-side calendar id) from a CalendarInfo id.
 /// Google ids are `google:<accountId>:<calendarId>`; Apple ids are `apple:<url>`.
-fn split_calendar_id(calendar_id: &str) -> Result<(Provider, String, String), String> {
+pub(crate) fn split_calendar_id(calendar_id: &str) -> Result<(Provider, String, String), String> {
     if let Some(rest) = calendar_id.strip_prefix("google:") {
         let (account, cal) = rest
             .split_once(':')
@@ -105,7 +105,7 @@ fn split_calendar_id(calendar_id: &str) -> Result<(Provider, String, String), St
     }
 }
 
-async fn google_access_token(state: &AppState, account_id: &str) -> Result<String, String> {
+pub(crate) async fn google_access_token(state: &AppState, account_id: &str) -> Result<String, String> {
     let refresh = store::get_secret(&store::google_secret_key(account_id))
         .ok_or("找不到此 Google 账号的登录信息，请在设置中重新登录。")?;
     let s = state.settings();
@@ -113,14 +113,14 @@ async fn google_access_token(state: &AppState, account_id: &str) -> Result<Strin
         .await
 }
 
-fn apple_creds(state: &AppState) -> Result<AppleCreds, String> {
+pub(crate) fn apple_creds(state: &AppState) -> Result<AppleCreds, String> {
     let a = state.accounts();
     let apple_id = a.apple_id.ok_or("尚未连接 iCloud 账号。")?;
     let password = store::get_secret(store::SECRET_APPLE_PASSWORD).ok_or("找不到 iCloud 的 App 专用密码。")?;
     Ok(AppleCreds { apple_id, password })
 }
 
-fn validate_input(input: &EventInput) -> Result<(), String> {
+pub(crate) fn validate_input(input: &EventInput) -> Result<(), String> {
     if input.title.trim().is_empty() {
         return Err("请输入标题。".into());
     }
@@ -132,7 +132,7 @@ fn validate_input(input: &EventInput) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_date(s: &str) -> Result<NaiveDate, String> {
+pub(crate) fn parse_date(s: &str) -> Result<NaiveDate, String> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| format!("无效日期「{s}」：{e}"))
 }
 
@@ -347,6 +347,7 @@ pub async fn respond_event(
 #[tauri::command]
 pub async fn create_event(app: AppHandle, state: State<'_, AppState>, input: EventInput) -> Result<SyncResult, String> {
     validate_input(&input)?;
+    let guard = state.sync_lock.lock().await;
     let (provider, account, remote_cal) = split_calendar_id(&input.calendar_id)?;
     match provider {
         Provider::Google => {
@@ -359,6 +360,7 @@ pub async fn create_event(app: AppHandle, state: State<'_, AppState>, input: Eve
         }
         Provider::Ics => unreachable!(),
     }
+    drop(guard);
     Ok(resync_last(&app).await)
 }
 
@@ -374,6 +376,7 @@ pub async fn update_event(
     if input.calendar_id != calendar_id {
         return Err("目前无法将日程移到其他日历。".into());
     }
+    let guard = state.sync_lock.lock().await;
     let (provider, account, remote_cal) = split_calendar_id(&calendar_id)?;
     match provider {
         Provider::Google => {
@@ -386,6 +389,7 @@ pub async fn update_event(
         }
         Provider::Ics => unreachable!(),
     }
+    drop(guard);
     Ok(resync_last(&app).await)
 }
 
@@ -396,6 +400,7 @@ pub async fn delete_event(
     calendar_id: String,
     remote_id: String,
 ) -> Result<SyncResult, String> {
+    let guard = state.sync_lock.lock().await;
     let (provider, account, remote_cal) = split_calendar_id(&calendar_id)?;
     match provider {
         Provider::Google => {
@@ -408,6 +413,7 @@ pub async fn delete_event(
         }
         Provider::Ics => unreachable!(),
     }
+    drop(guard);
     Ok(resync_last(&app).await)
 }
 
