@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AccountInfo, CalEvent, EventInput, IcsFeed, InvitationResponse, Settings, SyncResult, WindowMode } from "./types";
+import type { AccountInfo, CalEvent, CalendarInfo, EventInput, IcsFeed, InvitationResponse, Settings, SyncResult, WindowMode } from "./types";
 import { mock } from "./mock";
 
 /** true when running inside the Tauri webview; false in a plain browser (vite dev). */
@@ -68,6 +68,8 @@ export const onEventsUpdated = (cb: (r: SyncResult) => void): Promise<UnlistenFn
 /** Emitted when the window mode changes (from tray menu). */
 export const onWindowModeChanged = (cb: (m: WindowMode) => void): Promise<UnlistenFn> =>
   isTauri ? listen<WindowMode>("window-mode-changed", (e) => cb(e.payload)) : mock.noopListen();
+export const onEventWritten = (cb: (r: { event: CalEvent; calendar: CalendarInfo }) => void): Promise<UnlistenFn> =>
+  isTauri ? listen<{ event: CalEvent; calendar: CalendarInfo }>("event-written", (e) => cb(e.payload)) : mock.noopListen();
 /** Emitted when the tray asks the UI to open settings. */
 export const onOpenSettings = (cb: () => void): Promise<UnlistenFn> =>
   isTauri ? listen("open-settings", () => cb()) : mock.noopListen();

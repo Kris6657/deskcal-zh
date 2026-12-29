@@ -1,5 +1,9 @@
 mod apple;
 mod commands;
+mod cli_calendar;
+mod cli_protocol;
+#[cfg(windows)]
+mod cli_server;
 mod feed;
 mod google;
 mod vevent;
@@ -157,6 +161,8 @@ pub fn run() {
 
             notify::start(handle.clone());
             sync::start_background(handle.clone());
+            #[cfg(windows)]
+            cli_server::start(handle.clone());
             Ok(())
         })
         .on_window_event(|window, event| match event {

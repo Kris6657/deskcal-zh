@@ -7,6 +7,7 @@ import {
   getSettings,
   hideWindow,
   onEventsUpdated,
+  onEventWritten,
   onOpenSettings,
   onWindowModeChanged,
   saveSettings,
@@ -216,6 +217,12 @@ export default function App() {
 
     const unlisten: Promise<() => void>[] = [
       onEventsUpdated((r) => applyResult(r, null)),
+      onEventWritten(({ event, calendar }) => {
+        setCalendars((prev) => mergeStable(prev, [...prev.filter((item) => item.id !== calendar.id), calendar], calendarKey));
+        const sameEvent = (item: CalEvent) => item.calendarId === event.calendarId && item.remoteId === event.remoteId;
+        setEvents((prev) => [...prev.filter((item) => !sameEvent(item)), event]);
+        setPopup((prev) => prev?.kind === "event" && sameEvent(prev.ev) ? { ...prev, ev: event } : prev);
+      }),
       onWindowModeChanged((m: WindowMode) => setSettings((prev) => ({ ...prev, windowMode: m }))),
       onOpenSettings(() => setSettingsOpen(true)),
     ];
